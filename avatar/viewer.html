@@ -1,0 +1,955 @@
+<!doctype html>
+<!-- The game: a main menu (Play / Settings), settings for controls and the character (pick a scan, or add
+     one from a recording, scanned by server.py), and prop hunt on a map from map/exports/ (game.mjs has the rules,
+     physics.mjs moves things). Multiplayer: everyone who opens this page on the same server plays in one round
+     (friends use the public URL, see server.py); the host's bots fill it out.
+     Every scan is auto-rigged on load (rig.mjs) and plays the Mixamo clips in anims/ (retarget.mjs). Its open soles,
+     and the slit the leg cut opens, are filled with the average colour around them (holes.mjs).
+     Run python3 server.py and open http://localhost:8000/viewer.html. Options: ?obj=<path>.obj loads a scan directly,
+     ?map=<name> plays map/exports/<name>/ (default: dummy; the main menu picks it too), ?bots=N (default 3), ?role=seeker|hider.
+     It needs the server even for existing scans: browsers refuse to load rig.mjs from a file:// page. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Avatar Game</title>
+<style>
+  body { margin: 0; overflow: hidden; background: #87a9c9; font: 14px system-ui, sans-serif; }
+  #hud { position: absolute; top: 12px; left: 12px; max-width: 70ch; padding: 10px 12px; background: rgb(0 0 0 / .55); color: #fff; border-radius: 8px; }
+  /* Menus sit on a darkened, see-through layer over the background image. menu_bg.jpg doesn't exist yet: drop
+     one in this folder and it shows; until then the gradient under it is the placeholder. */
+  #menu { position: fixed; inset: 0; display: grid; place-items: center; color: #fff;
+    background: linear-gradient(rgb(0 0 0 / .6), rgb(0 0 0 / .6)), url(menu_bg.jpg) center / cover, linear-gradient(135deg, #6a9bc3, #2c3e50); }
+  #menu[hidden], #menu > section:not(.shown) { display: none; }
+  #menu > section { display: flex; flex-direction: column; align-items: center; gap: 12px; box-sizing: border-box; max-height: 100vh; overflow-y: auto; padding: 16px; }
+  #menu h1, #menu h2 { margin: 0 0 8px; font-weight: 600; }
+  #menu p { margin: 0; max-width: 46ch; text-align: center; opacity: .85; }
+  #menu button { font: inherit; font-size: 16px; min-width: 240px; padding: 10px 18px; color: #fff; cursor: pointer;
+    border: 1px solid rgb(255 255 255 / .35); border-radius: 8px; background: rgb(255 255 255 / .12); }
+  #menu button:hover, #menu button:focus-visible, #menu button[aria-pressed="true"] { background: rgb(255 255 255 / .3); }
+  #menu td { padding: 3px 10px; }
+  #menu td button { min-width: 150px; padding: 6px 10px; font-size: 14px; }
+  #menu input[type=text], #menu select { font: inherit; padding: 9px; border-radius: 8px; border: 1px solid rgb(255 255 255 / .35); background: rgb(0 0 0 / .3); color: #fff; }
+  .row { display: flex; gap: 16px; align-items: flex-start; }
+  #characters { display: flex; flex-direction: column; gap: 6px; max-height: 360px; overflow-y: auto; }
+  #preview { width: 260px; height: 360px; border-radius: 8px; background: rgb(255 255 255 / .06); }
+  /* The round: crosshair, the round's state along the top, news in the middle, and what a seeker sees while the
+     hiders hide. */
+  #crosshair { position: fixed; left: 50%; top: 50%; width: 6px; height: 6px; margin: -3px; border-radius: 50%; background: #fff; box-shadow: 0 0 0 1px #000; pointer-events: none; }
+  #round { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); padding: 8px 14px; background: rgb(0 0 0 / .55); color: #fff; border-radius: 8px; font-size: 16px; white-space: nowrap; }
+  #round:empty { display: none; }
+  #news { position: fixed; top: 28%; width: 100%; text-align: center; color: #fff; font-size: 28px; font-weight: 600; text-shadow: 0 2px 6px #000; pointer-events: none; }
+  #blind { position: fixed; inset: 0; display: grid; place-items: center; background: #000; color: #fff; font-size: 22px; }
+  #blind[hidden] { display: none; }
+</style>
+</head>
+<body>
+<div id="hud"><span id="help"></span> · zesty walk: <span id="zesty">off</span><div id="status"></div></div>
+<div id="blind" hidden></div>
+<div id="crosshair"></div><div id="round"></div><div id="news" role="status"></div>
+<div id="menu">
+  <section id="main" class="shown">
+    <h1>Avatar Game</h1>
+    <button data-go="game">Play</button>
+    <label>Map <select id="map-pick" title="In multiplayer, the host picks the map">
+      <option value="dummy">Test room</option><option value="splats/splat1">Tabletop (scanned)</option></select></label>
+    <button data-go="settings">Settings</button>
+  </section>
+  <section id="settings">
+    <h2>Settings</h2>
+    <button data-go="controls">Controls</button>
+    <button data-go="character">Character settings</button>
+    <button data-go="back" id="settings-back">Back</button>
+  </section>
+  <section id="controls">
+    <h2>Controls</h2>
+    <p>Click a control, then press the key or mouse button you want for it (Esc cancels).</p>
+    <table id="bindings"></table>
+    <button id="reset-controls">Reset to defaults</button>
+    <button data-go="settings">Back</button>
+  </section>
+  <section id="character">
+    <h2>Character settings</h2>
+    <div class="row"><div id="characters"></div><canvas id="preview" aria-label="character preview"></canvas></div>
+    <p>Add a character: name it, then upload a recording of the person (.mov or .mp4). Scanning takes about a minute.</p>
+    <div class="row"><input id="new-name" type="text" placeholder="Name" maxlength="40" aria-label="new character name"><button id="upload">Upload a recording</button></div>
+    <input id="pick" type="file" accept=".mov,.mp4,.m4v,video/*" hidden>
+    <div id="scan-status" role="status"></div>
+    <button data-go="settings">Back</button>
+  </section>
+</div>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/",
+  "@sparkjsdev/spark": "https://cdn.jsdelivr.net/npm/@sparkjsdev/spark@2.4.0/dist/spark.module.js"
+} }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
+import { MTLLoader } from 'three/addons/loaders/MTLLoader.js';
+import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
+import { SplatMesh, SparkRenderer } from '@sparkjsdev/spark'; // draws the props, which are Gaussian splats
+import { rig } from './rig.mjs';
+import { retarget } from './retarget.mjs';
+import { fillHoles } from './holes.mjs';
+import { newRound, apply } from './game.mjs';
+import { makeBody, step, rayBox } from './physics.mjs';
+
+const status = document.getElementById('status');
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87a9c9);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445544, 2));
+const sun = new THREE.DirectionalLight(0xffffff, 1.5);
+sun.position.set(5, 10, 4);
+sun.castShadow = true;
+Object.assign(sun.shadow.camera, { left: -15, right: 15, top: 15, bottom: -15 });
+scene.add(sun);
+scene.add(new SparkRenderer({ renderer })); // draws every SplatMesh in the scene
+
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.05, 200);
+
+// `player` moves and turns; `body` inside it holds the rigged scan.
+const player = new THREE.Group();
+const body = new THREE.Group();
+player.add(body);
+scene.add(player);
+body.add(new THREE.Mesh(new THREE.CapsuleGeometry(0.3, 1.2), new THREE.MeshStandardMaterial({ color: 0xcccccc })));
+body.children[0].position.y = 0.9;
+
+let scan = null, anim = null, bonesShown = false;
+
+// Mixamo clips, loaded once and fitted to each scan's skeleton. Any that are missing are skipped; with no
+// idle.fbx he stands with his arms down. One-shots play once over whatever he was doing.
+const CLIPS = ['idle', 'walk', 'sprint', 'zesty_walk', 'jump', 'backflip', 'attack'];
+const ONE_SHOTS = new Set(['jump', 'backflip', 'attack']);
+let sources = {};
+const sourcesReady = Promise.all(CLIPS.map(name => new FBXLoader().loadAsync(`anims/${name}.fbx`).then(fbx => [name, fbx], () => null)))
+  .then(found => (sources = Object.fromEntries(found.filter(Boolean))));
+
+async function useScan(obj) {
+  scan = await prepare(obj);
+  rigScan();
+}
+async function prepare(obj) {
+  await sourcesReady;
+  // Photogrammetry has no real-world scale: stand the scan on the ground and make it 1.8 m tall.
+  obj.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(obj);
+  const size = box.getSize(new THREE.Vector3()), center = box.getCenter(new THREE.Vector3());
+  const s = 1.8 / size.y, parts = [];
+  obj.traverse(o => o.isMesh && parts.push({ material: o.material, // unshared vertices, so the rig can cut the legs apart
+    geometry: (o.geometry.index ? o.geometry.toNonIndexed() : o.geometry.clone())
+      .applyMatrix4(o.matrixWorld).translate(-center.x, -box.min.y, -center.z).scale(s, s, s) }));
+  // Any pinhole the hole fill misses shows the inside of the scan, not the sky.
+  for (const p of parts) for (const m of [p.material].flat()) m.side = THREE.DoubleSide;
+  return { parts, turnAround: false, size: `${size.x.toFixed(2)} × ${size.y.toFixed(2)} × ${size.z.toFixed(2)} scan units` };
+}
+
+// Auto-rig a scan (yours, unless another player's is given) and skin every mesh in it to one shared skeleton,
+// inside `into`. Returns its animations.
+function rigScan(s = scan, into = body) {
+  const started = performance.now();
+  // Each triangle's colour (linear RGB): the rig looks for the face with it, and the hole fill averages it.
+  const colors = s.parts.flatMap(p => Array.from({ length: p.geometry.attributes.position.count / 3 },
+    (_, t) => triangleColor([p.material].flat()[0], p.geometry.attributes.uv, t)));
+  const srgb = new Float32Array(9 * colors.length), c = new THREE.Color();
+  colors.forEach((rgb, t) => { c.fromArray(rgb).convertLinearToSRGB(); for (let k = 0; k < 3; k++) c.toArray(srgb, 9 * t + 3 * k); });
+  const r = rig(concat(s.parts.map(p => p.geometry.attributes.position.array)), { turnAround: s.turnAround, triangles: true, colors: srgb });
+
+  const root = new THREE.Group(), bones = {}, joint = Object.fromEntries(r.bones.map(b => [b.name, b]));
+  for (const b of r.bones) { // rest pose: no rotations, each bone sits at its head, relative to its parent's head
+    const bone = (bones[b.name] = new THREE.Bone());
+    bone.name = b.name;
+    bone.position.fromArray(b.head).sub(new THREE.Vector3().fromArray(b.parent ? joint[b.parent].head : [0, 0, 0]));
+    (b.parent ? bones[b.parent] : root).add(bone);
+  }
+  into.clear();
+  into.add(root);
+  root.updateWorldMatrix(true, true);
+  const skeleton = new THREE.Skeleton(r.bones.map(b => bones[b.name]));
+  const geometries = [];
+  let first = 0;
+  for (const p of s.parts) {
+    const geometry = p.geometry.clone().rotateY(r.angle), n = geometry.attributes.position.count;
+    geometry.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(r.skinIndex.slice(4 * first, 4 * (first + n)), 4));
+    geometry.setAttribute('skinWeight', new THREE.Float32BufferAttribute(r.skinWeight.slice(4 * first, 4 * (first + n)), 4));
+    geometries.push(geometry);
+    first += n;
+  }
+  // Close the open soles and the slit the leg cut opens, each in the average colour of the scan around it.
+  const all = name => concat(geometries.map(g => g.attributes[name].array));
+  const fill = fillHoles({ position: all('position'), normal: all('normal'), skinIndex: r.skinIndex, skinWeight: r.skinWeight }, t => colors[t]);
+  const patch = new THREE.BufferGeometry();
+  for (const [name, array] of Object.entries(fill)) patch.setAttribute(name, new THREE.BufferAttribute(array, name.startsWith('skin') ? 4 : 3));
+  for (const [geometry, material] of [...geometries.map((g, i) => [g, s.parts[i].material]), [patch, patchMaterial]]) {
+    const mesh = new THREE.SkinnedMesh(geometry, material);
+    mesh.castShadow = true;
+    mesh.frustumCulled = false; // its bounds are the rest pose's
+    root.add(mesh);
+    mesh.bind(skeleton);
+  }
+  const helper = new THREE.SkeletonHelper(root); // goes in the scene: it already draws in world space
+  helper.visible = bonesShown;
+  if (into === body) anim?.helper.removeFromParent(), scene.add(helper);
+
+  const mixer = new THREE.AnimationMixer(root), actions = {}, spares = {}, roots = {}, speeds = {}, starts = {};
+  for (const [name, fbx] of Object.entries(sources)) {
+    const fit = retarget(fbx, r.bones, { oneShot: ONE_SHOTS.has(name) });
+    // A leap (the jump, the backflip): the physics lifts him, so the clip loses its own rise, and it starts at
+    // take-off, where the hips come back up out of the crouch, so the jump answers the key at once.
+    const hips = fit.clip.tracks.find(t => t.name === 'hips.position'), rest = joint.hips.head[1];
+    const ys = Array.from(hips.times, (_, i) => hips.values[3 * i + 1]), peak = ys.indexOf(Math.max(...ys));
+    if (fit.root && ys[peak] - rest > 0.1) {
+      const low = ys.indexOf(Math.min(...ys.slice(0, peak + 1)));
+      starts[name] = hips.times[ys.findIndex((y, i) => i > low && y >= rest)];
+      ys.forEach((y, i) => (hips.values[3 * i + 1] = Math.min(y, rest)));
+    }
+    actions[name] = mixer.clipAction(fit.clip);
+    speeds[name] = fit.speed;
+    if (fit.root) { // a one-shot, plus a spare copy so it can start over while the old run fades out
+      for (const action of [actions[name], (spares[name] = mixer.clipAction(fit.clip.clone()))]) {
+        action.setLoop(THREE.LoopOnce);
+        action.clampWhenFinished = true;
+      }
+      roots[name] = fit.root.createInterpolant();
+    }
+  }
+  if (!actions.idle) { // bring the A-pose arms most of the way down to the sides
+    const down = (s, k) => {
+      const out = Math.atan2(Math.abs(joint['hand' + s].tail[0] - joint['upperArm' + s].head[0]),
+        joint['upperArm' + s].head[1] - joint['hand' + s].tail[1]);
+      const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), -k * 0.85 * out).toArray();
+      return new THREE.QuaternionKeyframeTrack(`upperArm${s}.quaternion`, [0, 1], [...q, ...q]);
+    };
+    actions.idle = mixer.clipAction(new THREE.AnimationClip('idle', 1, [down('L', 1), down('R', -1)]));
+  }
+  // T-pose and A-pose: each arm turned from its rest direction (shoulder to fingertip) to point straight out
+  // sideways (T), or 45° down from that (A). The rest of him stands as scanned. Hiders are held in the A-pose.
+  const aim = (s, down) => new THREE.QuaternionKeyframeTrack(`upperArm${s}.quaternion`, [0], new THREE.Quaternion().setFromUnitVectors(
+    new THREE.Vector3().fromArray(joint['hand' + s].tail).sub(new THREE.Vector3().fromArray(joint['upperArm' + s].head)).normalize(),
+    new THREE.Vector3(s === 'L' ? 1 : -1, -down, 0).normalize()).toArray());
+  actions.tpose = mixer.clipAction(new THREE.AnimationClip('tpose', 1, [aim('L', 0), aim('R', 0)]));
+  actions.apose = mixer.clipAction(new THREE.AnimationClip('apose', 1, [aim('L', 1), aim('R', 1)]));
+  const rigged = { mixer, actions, spares, roots, speeds, starts, helper, current: null, rootAt: null, plays: 0 };
+  play('idle', 0.2, rigged);
+  if (into !== body) return rigged;
+  status.textContent = `loaded: ${s.size}, rigged ${r.bones.length} bones, filled ${fill.position.length / 9} hole ` +
+    `triangles and fitted ${Object.keys(sources).length} animations in ${Math.round(performance.now() - started)} ms`;
+  return (anim = rigged);
+}
+
+const concat = arrays => {
+  const out = new Float32Array(arrays.reduce((n, a) => n + a.length, 0));
+  arrays.reduce((offset, a) => (out.set(a, offset), offset + a.length), 0);
+  return out;
+};
+// Phong's defaults are the specular and shininess MTLLoader gives a scan.
+const patchMaterial = new THREE.MeshPhongMaterial({ vertexColors: true, side: THREE.DoubleSide });
+// Linear RGB a material shows at triangle t of a mesh: its colour times its texture at the triangle's middle.
+// ponytail: a part with several materials is coloured by its first. Object Capture bakes one.
+const texels = new WeakMap();
+function triangleColor(material, uv, t) {
+  const color = material.color.clone(), image = material.map?.image;
+  if (!uv || !image) return color.toArray();
+  if (!texels.has(image)) {
+    const canvas = Object.assign(document.createElement('canvas'), { width: image.width, height: image.height }), g = canvas.getContext('2d');
+    g.drawImage(image, 0, 0);
+    texels.set(image, g.getImageData(0, 0, image.width, image.height));
+  }
+  const { width, height, data } = texels.get(image), wrap = x => x - Math.floor(x);
+  const u = wrap((uv.getX(3 * t) + uv.getX(3 * t + 1) + uv.getX(3 * t + 2)) / 3), v = wrap((uv.getY(3 * t) + uv.getY(3 * t + 1) + uv.getY(3 * t + 2)) / 3);
+  const o = 4 * (Math.floor((material.map.flipY ? 1 - v : v) * (height - 1)) * width + Math.floor(u * (width - 1)));
+  return color.multiply(new THREE.Color().setRGB(data[o] / 255, data[o + 1] / 255, data[o + 2] / 255, material.map.colorSpace)).toArray();
+}
+
+// Scan a recording on the server, which saves it as a new character in scans/<name>/, then pick it.
+async function scanVideo(file, name) {
+  const say = text => (document.getElementById('scan-status').textContent = text);
+  say(`scanning ${file.name}... about a minute, keep this tab open`);
+  const ext = file.name.split('.').pop().toLowerCase();
+  let res;
+  try {
+    res = await fetch(`scan?ext=${encodeURIComponent(ext)}&name=${encodeURIComponent(name)}`, { method: 'POST', body: file });
+  } catch {
+    return say('scanning needs the server: run python3 server.py and open http://localhost:8000/viewer.html');
+  }
+  const body = await res.json().catch(() => ({ error: `server said ${res.status}` }));
+  if (!res.ok) return say(`scan failed: ${body.error}`);
+  say(`added ${body.obj.split('/')[1]}`);
+  await listCharacters();
+  choose(body.obj);
+}
+
+// MTLLoader only starts the texture downloads; the hole fill reads colours from them, so wait for them.
+function preload(mats, manager) {
+  const loaded = new Promise(done => (manager.onLoad = done)); // also called if a texture fails to load
+  mats.preload();
+  return Object.values(mats.materials).some(m => m.map) && loaded;
+}
+
+async function loadObj(objUrl) {
+  const dir = objUrl.slice(0, objUrl.lastIndexOf('/') + 1), res = await fetch(objUrl);
+  if (!res.ok) throw new Error(`${objUrl}: ${res.status}`);
+  const text = await res.text(), loader = new OBJLoader(), manager = new THREE.LoadingManager();
+  // Its materials: the .mtl it names (mtllib), else the one with its own name.
+  const mtl = text.match(/^mtllib\s+(.+?)\s*$/m)?.[1] ?? objUrl.slice(dir.length).replace(/\.obj$/i, '.mtl');
+  try {
+    const mats = await new MTLLoader(manager).setPath(dir).loadAsync(mtl);
+    await preload(mats, manager);
+    loader.setMaterials(mats);
+  } catch { /* no .mtl: load untextured */ }
+  return loader.parse(text);
+}
+
+// Characters are the scans in scans/ (the server lists them). The one picked is remembered; ?obj=<path> overrides it.
+let characters = [], chosen = new URLSearchParams(location.search).get('obj') ?? localStorage.getItem('character');
+async function listCharacters() {
+  characters = await fetch('characters').then(r => r.json()).catch(() => []);
+  document.getElementById('characters').replaceChildren(...characters.map(c => {
+    return Object.assign(document.createElement('button'), { textContent: c.name, onclick: () => choose(c.obj) });
+  }));
+  mark();
+}
+const mark = () => document.querySelectorAll('#characters button').forEach((b, i) => b.setAttribute('aria-pressed', characters[i].obj === chosen));
+function choose(obj) {
+  chosen = obj;
+  localStorage.setItem('character', obj);
+  mark();
+  showPreview(obj);
+  loadCharacter(obj);
+}
+async function loadCharacter(url) {
+  status.textContent = `loading ${url}...`;
+  try {
+    const obj = await loadObj(url);
+    if (url === chosen) await useScan(obj); // skip it if another character was picked meanwhile
+  } catch (err) {
+    status.textContent = `could not load ${url}: ${err.message ?? err}`;
+  }
+}
+listCharacters().then(() => {
+  const forced = new URLSearchParams(location.search).has('obj');
+  if (!forced && !characters.some(c => c.obj === chosen)) { // rescanned (new file name) or deleted
+    const folder = c => c?.split('/')[1];
+    chosen = (characters.find(c => folder(c.obj) === folder(chosen)) ?? characters[0])?.obj;
+  }
+  mark();
+  if (chosen) loadCharacter(chosen);
+  else status.textContent = 'no characters yet: add one in Settings > Character settings';
+});
+document.getElementById('upload').onclick = () => document.getElementById('pick').click();
+document.getElementById('pick').onchange = e => {
+  const file = e.target.files[0], name = document.getElementById('new-name').value.trim();
+  e.target.value = '';
+  if (file) scanVideo(file, name || file.name.replace(/\.[^.]+$/, ''));
+};
+
+// Character preview: the picked scan as captured (no rig), turning slowly on its own small stage.
+const previewRenderer = new THREE.WebGLRenderer({ canvas: document.getElementById('preview'), antialias: true, alpha: true });
+previewRenderer.setPixelRatio(devicePixelRatio);
+previewRenderer.setSize(260, 360, false);
+const previewScene = new THREE.Scene(), turntable = new THREE.Group(), previewCamera = new THREE.PerspectiveCamera(30, 260 / 360, 0.1, 20);
+previewScene.add(new THREE.HemisphereLight(0xffffff, 0x445544, 2), sun.clone(), turntable);
+previewCamera.position.set(0, 1.1, 5.5);
+previewCamera.lookAt(0, 0.9, 0);
+let previewing = null;
+async function showPreview(url) {
+  if (url === previewing) return;
+  previewing = url;
+  const obj = await loadObj(url).catch(() => null);
+  if (!obj || url !== previewing) return;
+  const box = new THREE.Box3().setFromObject(obj), size = box.getSize(new THREE.Vector3()), center = box.getCenter(new THREE.Vector3());
+  const s = 1.8 / size.y;
+  obj.scale.setScalar(s);
+  obj.position.set(-center.x * s, -box.min.y * s, -center.z * s);
+  turntable.clear();
+  turntable.add(obj);
+}
+
+// Crossfade to another clip. One-shots start from their first frame (even over themselves: the spare copy takes
+// over and the old run fades out); looping clips pick up where they were. Yours, unless another rig is given.
+function play(name, fade = 0.2, an = anim) {
+  let next = an.actions[name];
+  const prev = an.actions[an.current];
+  if (next === prev && an.spares[name]) [next, an.spares[name]] = [an.spares[name], next];
+  if (!next || next === prev) return;
+  an.actions[name] = next;
+  next.reset().play();
+  next.time = an.starts[name] ?? 0;
+  if (prev) next.crossFadeFrom(prev, fade, false);
+  an.current = name;
+  an.plays++; // so the other players see a one-shot start over
+  an.rootAt = an.roots[name]?.evaluate(next.time).slice();
+}
+// A one-shot that hasn't reached its last 0.2 s, which is spent fading into whatever comes next.
+const busy = () => ONE_SHOTS.has(anim?.current) && anim.actions[anim.current].time < anim.actions[anim.current].getClip().duration - 0.2;
+
+// Controls: action -> [what it does, default input]. Inputs are KeyboardEvent codes, or Mouse0/1/2 for the mouse
+// buttons. Changes are saved in this browser.
+const ACTIONS = {
+  forward: ['Walk forward', 'KeyW'], back: ['Walk back', 'KeyS'], left: ['Walk left', 'KeyA'], right: ['Walk right', 'KeyD'],
+  sprint: ['Sprint (hold)', 'ShiftLeft'], jump: ['Jump (twice quickly, standing: backflip)', 'Space'],
+  attack: ['Attack (seekers hit what the crosshair is on)', 'Mouse0'], disguise: ['Become the prop the crosshair is on (hiders)', 'Mouse2'],
+  use: ['Pick up / drop a prop', 'KeyE'], view: ['First / third person', 'KeyV'], zesty: ['Zesty walk on/off', 'KeyZ'],
+  turn: ['Turn around (if it walks backwards)', 'KeyR'], bones: ['Show bones', 'KeyB'],
+  hud: ['Show/hide this panel', 'KeyH'], ground: ['Show/hide the map', 'KeyG'], tpose: ['T-pose on/off (moving ends it)', 'KeyT'],
+};
+const DEFAULTS = Object.fromEntries(Object.entries(ACTIONS).map(([action, [, input]]) => [action, input]));
+let saved = {};
+try { saved = JSON.parse(localStorage.getItem('controls')) ?? {}; } catch { /* unreadable: use the defaults */ }
+const bind = Object.fromEntries(Object.keys(DEFAULTS).map(action => [action, typeof saved[action] === 'string' ? saved[action] : DEFAULTS[action]]));
+const keyName = code => ({ Mouse0: 'Left click', Mouse1: 'Middle click', Mouse2: 'Right click' })[code] ??
+  code.replace(/^(Key|Digit)/, '').replace(/^(.+)(Left|Right)$/, '$2 $1');
+let capturing = null, swallowClick = false; // capturing: the action waiting for its new input
+function showControls() {
+  document.getElementById('bindings').replaceChildren(...Object.entries(ACTIONS).map(([action, [label]]) => {
+    const row = document.createElement('tr'), cell = document.createElement('td');
+    cell.append(Object.assign(document.createElement('button'), {
+      textContent: capturing === action ? 'press a key...' : keyName(bind[action]),
+      onclick: () => { capturing = action; showControls(); },
+    }));
+    row.append(Object.assign(document.createElement('td'), { textContent: label }), cell);
+    return row;
+  }));
+  document.getElementById('help').textContent = Object.entries(ACTIONS).map(([action, [label]]) => `${keyName(bind[action])}: ${label}`)
+    .concat('Mouse: look (click the game first)', 'Wheel: camera distance', 'Esc: settings').join(' · ');
+}
+function rebind(input) {
+  if (input !== 'Escape') { // Esc cancels: it's the menu key
+    const taken = Object.keys(bind).find(action => bind[action] === input);
+    if (taken) bind[taken] = bind[capturing]; // swap, so no input does two things
+    bind[capturing] = input;
+    localStorage.setItem('controls', JSON.stringify(bind));
+  }
+  capturing = null;
+  showControls();
+}
+document.getElementById('reset-controls').onclick = () => { Object.assign(bind, DEFAULTS); localStorage.removeItem('controls'); showControls(); };
+addEventListener('pointerdown', e => { // a mouse button pressed while waiting for an input becomes it
+  if (!capturing) return;
+  e.preventDefault();
+  e.stopPropagation();
+  swallowClick = e.button === 0; // and the click it ends in mustn't press whatever is under the pointer
+  rebind('Mouse' + e.button);
+}, true);
+addEventListener('click', e => { if (swallowClick) { swallowClick = false; e.stopPropagation(); } }, true);
+showControls();
+
+// Menus. Escape opens settings from the game, and goes back a screen in the menus.
+const menu = document.getElementById('menu');
+let screen = 'main', inGame = false;
+function show(to) {
+  if (to === 'back') to = inGame ? 'game' : 'main';
+  screen = to;
+  capturing = null;
+  keys.clear(); // keys held when the menu opened would otherwise stay down
+  menu.hidden = to === 'game';
+  if (to === 'game') {
+    inGame = true;
+    document.activeElement?.blur(); // so Space doesn't press the last menu button
+    lockMouse();
+    Promise.all([mapReady, netReady]).then(() => state || (net.host && startRound()));
+  } else {
+    if (document.pointerLockElement) document.exitPointerLock();
+    for (const section of menu.children) section.classList.toggle('shown', section.id === to);
+    menu.querySelector(`#${to} button`)?.focus();
+  }
+  document.getElementById('settings-back').textContent = inGame ? 'Back to game' : 'Back';
+  if (to === 'controls') showControls();
+  if (to === 'character') { listCharacters(); if (chosen) showPreview(chosen); }
+}
+menu.addEventListener('click', e => { const go = e.target.closest('[data-go]')?.dataset.go; if (go) show(go); });
+menu.addEventListener('contextmenu', e => e.preventDefault()); // right-click can be bound
+
+// Looking around: the mouse turns the view once the game has it (clicking the game gives it). Esc takes it back,
+// and that opens settings.
+let yaw = 0, pitch = -0.2, firstPerson = false, distance = 4, unlockedAt = -1e9;
+const lockMouse = () => renderer.domElement.requestPointerLock()?.catch?.(() => {});
+document.addEventListener('pointerlockchange', () => {
+  if (document.pointerLockElement || !menu.hidden) return;
+  unlockedAt = performance.now();
+  show('settings');
+});
+addEventListener('mousemove', e => {
+  if (document.pointerLockElement !== renderer.domElement) return;
+  yaw -= e.movementX * 0.0025;
+  pitch = Math.max(-1.4, Math.min(1.4, pitch - e.movementY * 0.0025));
+});
+renderer.domElement.addEventListener('wheel', e => (distance = Math.max(1.5, Math.min(10, distance + e.deltaY * 0.004))), { passive: true });
+
+// The map: map/exports/<name>/, as the team exports it (make_dummy_map.mjs writes one like it). The room mesh is
+// the map: solid, and nothing to hide as. Each prop is Gaussian splats that the physics moves as a box (its bounds
+// in manifest.json).
+const params = new URLSearchParams(location.search), MAP_NAME = params.get('map') ?? 'dummy', MAP = `map/exports/${MAP_NAME}/`;
+// The main menu's map picker plays another map by reloading the page on it. In multiplayer everyone plays the host's.
+const mapPick = document.getElementById('map-pick');
+mapPick.value = MAP_NAME;
+mapPick.onchange = () => (params.set('map', mapPick.value), (location.search = params));
+// false, and off to it, if the host is on another map that's one of these
+const onMap = name => name === MAP_NAME || ![...mapPick.options].some(o => o.value === name) || (params.set('map', name), location.replace(`?${params}`));
+const props = {}, solid = [], raycaster = new THREE.Raycaster();
+let room = null, spawn = [0, 0, 0], lowest = 0;
+// The physics feels the map with rays.
+// ponytail: each ray tests every map triangle, which is fine for the dummy's 108. A scanned room (~50k) wants
+// three-mesh-bvh's acceleratedRaycast on `solid`.
+function cast(o, d, far) {
+  raycaster.set(new THREE.Vector3(...o), new THREE.Vector3(...d));
+  raycaster.far = far;
+  return raycaster.intersectObjects(solid, false)[0]?.distance ?? Infinity;
+}
+// A prop's splats, placed so that their origin is the bottom middle of the prop's box.
+function splatsOf(prop) {
+  const splat = new SplatMesh({ url: prop.url });
+  splat.scale.setScalar(prop.scale);
+  splat.position.set(-prop.center[0], prop.half[1] - prop.center[1], -prop.center[2]);
+  return splat;
+}
+// A splat map (?map=splats/<name>) is map/exports/splats/<name>/splat.ply, as nerfstudio exports it (z up), or the
+// lighter splat.spz that lighten_splat.mjs makes of it, and room.json, which says which, and where its room is. It
+// borrows the dummy's props, and the solid part is a box around the room.
+// ponytail: so the furniture isn't solid. SplatMesh can be raycast, but at ~500k splats a ray that's too slow for
+// the physics' few hundred rays a frame; a coarse collider mesh made from the splats would be the upgrade.
+const SPLAT = MAP.includes('/splats/'), PROPS = SPLAT ? 'map/exports/dummy/' : MAP;
+async function splatRoom() {
+  const r = await fetch(MAP + 'room.json').then(res => res.json()), splat = new SplatMesh({ url: MAP + (r.file ?? 'splat.ply') });
+  await splat.initialized;
+  splat.rotation.x = -Math.PI / 2; // z up to y up, and the middle of the room's floor to the origin
+  splat.position.set(-r.center[0], -r.floor, r.center[1]);
+  const turned = new THREE.Group().add(splat), walls = new THREE.Mesh(new THREE.BoxGeometry(...r.size), new THREE.MeshBasicMaterial({ visible: false }));
+  // The walls along x and z, and tipped by `level` (degrees about x and z) if the capture's up isn't quite straight.
+  const [tipX, tipZ] = (r.level ?? [0, 0]).map(d => (d * Math.PI) / 180);
+  turned.rotation.set(tipX, (-r.turn * Math.PI) / 180, tipZ, 'XZY');
+  walls.position.y = r.size[1] / 2;
+  const room = new THREE.Group().add(turned, walls);
+  room.scale.setScalar(r.scale);
+  return room;
+}
+const mapReady = (async () => {
+  const manifest = await fetch(PROPS + 'manifest.json').then(r => r.json()), s = manifest.scale ?? 1;
+  if (SPLAT) room = await splatRoom();
+  else (room = await loadObj(MAP + 'room_mesh/mesh.obj')).scale.setScalar(s);
+  room.traverse(o => {
+    if (!o.isMesh) return;
+    for (const m of [o.material].flat()) m.side = THREE.DoubleSide;
+    o.castShadow = o.receiveShadow = true;
+    solid.push(o);
+  });
+  scene.add(room);
+  room.updateMatrixWorld(true);
+  // Each round the props start where they are in the manifest (`start`). On a splat map that's the dummy's layout,
+  // squeezed or stretched to fit the splat's room, whose middle is the origin (their sizes are kept).
+  const box = new THREE.Box3().setFromObject(room), reach = k => Math.max(...manifest.props.map(p => Math.abs(p.center[k] * s)));
+  const fit = SPLAT ? [(box.max.x - 0.35) / reach(0), 1, (box.max.z - 0.35) / reach(2)] : [1, 1, 1];
+  for (const p of manifest.props) {
+    const prop = { id: p.id, url: PROPS + p.ply, scale: s, center: p.center.map(x => x * s), half: p.extents.map(x => (x * s) / 2), group: new THREE.Group() };
+    prop.start = prop.center.map((x, k) => x * fit[k]);
+    prop.box = Object.assign(makeBody(prop.start, prop.half, Math.max(1, 1200 * prop.half[0] * prop.half[1] * prop.half[2])), { id: p.id }); // 150 kg/m³
+    prop.group.add(splatsOf(prop));
+    scene.add(prop.group);
+    props[p.id] = prop;
+  }
+  // Everyone starts on the floor under the middle of the map.
+  const mid = box.getCenter(new THREE.Vector3()), down = cast(mid.toArray(), [0, -1, 0], Infinity);
+  spawn = [mid.x, Number.isFinite(down) ? mid.y - down : box.min.y, mid.z];
+  lowest = box.min.y;
+})().catch(err => { status.textContent = `could not load the map ${MAP}: ${err.message ?? err}`; throw err; });
+
+// Everyone in the round. The rules see them as state.players; `actors` is what the screen and the physics need:
+// { id, name, group, human, box, local, bot, ... }. A local actor's box moves here: yours, and the host's bots'.
+// Anyone else's is a puppet: it glides to where the network last said they were, and the physics can't push it.
+// Bots fill out the round (?bots=N, default 3); only the host has them.
+const HUMAN = [0.25, 0.9, 0.25], JUMP = 4.5, BOTS = +(params.get('bots') ?? 3), PUPPET = {};
+let ME = 'you'; // until the server names you
+const actors = { [ME]: { id: ME, group: player, human: body, box: makeBody([0, 0, 0], HUMAN, 70, 0.3), local: true } };
+function actor(id) {
+  if (actors[id]) return actors[id];
+  const capsule = new THREE.Mesh(new THREE.CapsuleGeometry(0.3, 1.2), new THREE.MeshStandardMaterial());
+  capsule.position.y = 0.9;
+  capsule.castShadow = true;
+  const human = new THREE.Group().add(capsule), group = new THREE.Group().add(human), box = makeBody(spawn, HUMAN, 70, 0.3);
+  box.held = PUPPET;
+  scene.add(group);
+  return (actors[id] = { id, group, human, box, local: false });
+}
+function forget(id) { // they left
+  const a = actors[id];
+  if (!a || id === ME) return;
+  a.group.removeFromParent();
+  if (props[a.carry]) props[a.carry].box.held = null;
+  delete actors[id];
+}
+let state = null, holding = null, tposing = false;
+const myName = () => chosen?.split('/')[1] ?? 'Player';
+
+// The host starts every round, with everyone playing (who has said where they are) and its bots.
+function startRound() {
+  const bots = Array.from({ length: BOTS }, (_, i) => ({ id: `bot${i + 1}`, name: `Bot ${i + 1}`, bot: true }));
+  for (const b of bots) Object.assign(actor(b.id), { local: true, bot: true }).box.held = null;
+  const roster = [{ id: ME, name: myName() }, ...Object.values(actors).filter(a => a.to && !a.bot).map(a => ({ id: a.id, name: a.name })), ...bots];
+  const role = params.get('role'); // ?role=seeker|hider: you're first in the roster, and a bot is last
+  const random = role === 'seeker' ? () => 0 : role === 'hider' && roster.length > 1 ? () => 0.999 : Math.random;
+  state = { ...newRound(roster, Object.keys(props), random), round: (state?.round ?? 0) + 1 };
+  for (const prop of Object.values(props)) Object.assign(prop.box, { pos: [...prop.start], vel: [0, 0, 0], held: null });
+  begin();
+}
+// A round starts (or you join one): you, and the host's bots, go to the spawn, seekers in the middle and hiders
+// around them.
+function begin() {
+  drop();
+  tposing = false;
+  const ids = Object.keys(state.players);
+  for (const a of Object.values(actors)) if (a.local && state.players[a.id]) {
+    place(a, state.players[a.id].team === 'seeker' ? 0 : 1.5, ids.indexOf(a.id));
+    a.goal = null;
+  }
+  news(state.players[ME].team === 'hider' ? 'You hide! Right-click a prop to become it.' : state.phase === 'hiding' ? 'You seek! Wait while they hide.' : 'You seek! Find the hiders.');
+}
+// On the floor at the spawn, or around it.
+function place(a, radius = 0, i = 0) {
+  const t = (2 * Math.PI * i) / Object.keys(state.players).length;
+  a.box.pos = [spawn[0] + radius * Math.cos(t), spawn[1] + a.box.half[1] + 0.05, spawn[2] + radius * Math.sin(t)];
+  a.box.vel = [0, 0, 0];
+}
+const paint = a => a.bot && a.human.children[0]?.material.color.set(a.team === 'seeker' ? 0xc0392b : 0x2e86c1);
+// Turn someone into a copy of a prop, or back into themselves (null). Their box becomes that size, feet in place.
+function become(a, prop) {
+  if (a.id === ME) drop();
+  a.as = prop?.id ?? null;
+  a.disguise?.removeFromParent();
+  a.disguise = prop && splatsOf(prop);
+  if (prop) a.group.add(a.disguise), (a.group.rotation.y = 0); // boxes don't turn, so neither do props
+  a.human.visible = !prop;
+  const feet = a.box.pos[1] - a.box.half[1];
+  a.box.half = [...(prop ? prop.half : HUMAN)];
+  a.box.pos[1] = feet + a.box.half[1];
+}
+const drop = () => { if (holding) holding.held = null; holding = null; };
+// Make everyone look the way the round says: who is in it, as what, on which team, alive or not.
+function sync() {
+  for (const [id, p] of Object.entries(state.players)) {
+    const a = actor(id);
+    Object.assign(a, { name: p.name, bot: !!p.bot });
+    if (a.as !== (p.disguise ?? null)) become(a, props[p.disguise] ?? null);
+    if (a.team !== p.team) (a.team = p.team), paint(a);
+    a.group.visible = p.alive && !(id === ME && firstPerson);
+  }
+  // Not in it: bots and anyone who left go; players who haven't joined yet wait, hidden.
+  for (const a of Object.values(actors)) if (!state.players[a.id]) a.bot || !a.to ? forget(a.id) : (a.group.visible = false);
+}
+
+// Every change to the round goes through here. The host runs the rules and tells everyone what came of it;
+// anyone else asks the host.
+function dispatch(action) {
+  if (!net.host) return net.send({ type: 'act', action });
+  const events = apply(state, action);
+  if (events.length) net.send({ type: 'events', events });
+  events.forEach(react);
+}
+function react(e) {
+  const a = actors[e.id], mine = e.id === ME, who = e.name ?? state.players[e.id]?.name ?? 'Someone';
+  if (e.type === 'seek') news('Ready or not, here they come!');
+  if (e.type === 'hit') knock((props[e.target] ?? actors[e.target])?.box, a?.box);
+  if (e.type === 'hurt' && mine && e.by !== ME) news(`You're hit! ${e.hp} HP left`);
+  if (e.type === 'caught') {
+    if (a?.local) place(a), (a.goal = null);
+    news(mine ? 'Found! Now you seek.' : `${who} was found`);
+  }
+  if (e.type === 'out') {
+    if (mine) drop();
+    news(mine ? "Out of health: you're out until the next round" : `${who} is out`);
+  }
+  if (e.type === 'join' && !mine) news(`${who} joined`);
+  if (e.type === 'leave') news(`${who} left`);
+  if (e.type === 'over') news(e.winner === 'seekers' ? 'The seekers win!' : 'The hiders win!');
+  if (e.type === 'restart' && net.host) startRound();
+}
+// A hit knocks what it hits away from the hitter (light things further). Whoever moves that box sees it.
+function knock(t, from) {
+  if (!t || !from || t.held === PUPPET) return;
+  const d = [t.pos[0] - from.pos[0], t.pos[2] - from.pos[2]], len = Math.hypot(...d) || 1, k = Math.min(1, 30 / t.mass);
+  t.vel[0] += (4 * k * d[0]) / len;
+  t.vel[1] += 2 * k;
+  t.vel[2] += (4 * k * d[1]) / len;
+}
+let newsTimer = 0;
+function news(text) {
+  document.getElementById('news').textContent = text;
+  clearTimeout(newsTimer);
+  newsTimer = setTimeout(() => (document.getElementById('news').textContent = ''), 3000);
+}
+
+// Multiplayer. Everyone who opens this page on the same server plays in one round: server.py's /ws passes messages
+// between them, stamped with who sent them. The first one there is the host. It runs the rules and the props'
+// physics, and 20 times a second sends everyone the round ('world'). Everyone moves themselves and sends where
+// they are ('me'), tells the host what they do ('act'), and hears from it what came of that ('events').
+// If the host leaves, the next one to have arrived takes over with a new round. Without the server: single player.
+// ponytail: players say where they are and the host believes them, which is fine among friends.
+const net = { host: true, hostId: null, send: () => {} };
+const netReady = new Promise(ready => {
+  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.type !== 'welcome') return receive(m);
+    const mine = actors[ME];
+    delete actors[ME];
+    actors[(ME = mine.id = m.id)] = mine;
+    Object.assign(net, { hostId: m.host, host: m.host === ME, send: msg => ws.readyState === 1 && ws.send(JSON.stringify(msg)) });
+    mapPick.disabled = !net.host;
+    ready();
+  };
+  ws.onclose = () => {
+    ready();
+    net.send = () => {};
+    if (net.host) return;
+    net.host = true;
+    for (const id of Object.keys(actors)) if (!actors[id].local) forget(id);
+    news('Lost the server: playing on alone');
+    mapReady.then(startRound);
+  };
+});
+function receive(m) {
+  if (m.type === 'leave') {
+    forget(m.from);
+    const was = net.host;
+    Object.assign(net, { hostId: m.host, host: m.host === ME });
+    if (net.host && !was) mapReady.then(startRound); // the host left: take over
+    else if (net.host && state) dispatch({ type: 'leave', id: m.from });
+  }
+  if (m.type === 'world' && m.from === net.hostId && !onMap(m.map)) return; // the host is on another map: go there
+  if (m.type === 'world' && m.from === net.hostId && m.state?.players?.[ME]) { // once you're in the round
+    const fresh = m.state.round !== state?.round;
+    state = m.state;
+    for (const [id, p] of Object.entries(m.props)) if (props[id] && props[id].box !== holding) Object.assign(props[id].box, { pos: p.slice(0, 3), vel: p.slice(3) });
+    for (const [id, b] of Object.entries(m.bots)) pose(actor(id), b);
+    if (fresh) begin();
+  }
+  if (m.type === 'events' && m.from === net.hostId) m.events.forEach(react);
+  if (m.type === 'act' && net.host && state && ['hit', 'disguise'].includes(m.action?.type)) dispatch({ ...m.action, id: m.from });
+  if (m.type === 'me') {
+    const a = actor(m.from);
+    pose(a, m);
+    a.name = String(m.name ?? 'Player').slice(0, 40);
+    // They look like their character: one of the scans on this server, rigged here.
+    if (m.obj !== a.obj && /^scans\/[^/]+\/obj\/[^/]+\.obj$/.test(m.obj)) {
+      a.obj = m.obj;
+      loadObj(m.obj).then(prepare).then(s => a.obj === m.obj && actors[a.id] && (a.anim = rigScan(s, a.human))).catch(() => {});
+    }
+    if (a.anim && m.plays !== a.plays) (a.plays = m.plays), play(m.clip, 0.15, a.anim);
+    if (!net.host) return;
+    // What they carry: they move it, the host's physics goes along.
+    const prop = props[m.carry?.id];
+    if (props[a.carry] && a.carry !== m.carry?.id) props[a.carry].box.held = null;
+    a.carry = prop && m.carry.id;
+    if (prop && m.carry.pos?.length === 3 && m.carry.pos.every(Number.isFinite)) Object.assign(prop.box, { pos: m.carry.pos, vel: [0, 0, 0], held: a.box });
+    if (!a.joined) { // new: into this round, or a fresh one if you were on your own
+      a.joined = true;
+      mapReady.then(() => (!state || Object.keys(state.players).length < 2 ? startRound() : dispatch({ type: 'join', id: a.id, name: a.name })));
+    }
+  }
+}
+// Where someone else is (their feet) and which way they face.
+function pose(a, m) {
+  if (Array.isArray(m.feet) && m.feet.length === 3 && m.feet.every(Number.isFinite)) a.to = m.feet;
+  a.rot = Number.isFinite(m.rot) ? m.rot : 0;
+}
+// 20 times a second: where you are, and (the host) the round.
+let sendIn = 0;
+function send(dt) {
+  if ((sendIn -= dt) > 0) return;
+  sendIn = 0.05;
+  const r = x => Math.round(x * 1000) / 1000, feet = b => [b.pos[0], b.pos[1] - b.half[1], b.pos[2]].map(r);
+  // You're sent once the map is here, so that you're somewhere.
+  if (inGame && solid.length) net.send({ type: 'me', name: myName(), obj: chosen, feet: feet(actors[ME].box), rot: r(player.rotation.y),
+    clip: anim?.current, plays: anim?.plays, carry: holding && { id: holding.id, pos: holding.pos.map(r) } });
+  if (net.host && state) net.send({ type: 'world', map: MAP_NAME, state,
+    props: Object.fromEntries(Object.values(props).map(p => [p.id, [...p.box.pos, ...p.box.vel].map(r)])),
+    bots: Object.fromEntries(Object.values(actors).filter(a => a.bot && a.local).map(a => [a.id, { feet: feet(a.box), rot: r(a.group.rotation.y) }])) });
+}
+
+// What the crosshair is on, if it's within `reach` of you: a prop or another player, never the map.
+function aimed(reach) {
+  const o = camera.position.toArray(), d = camera.getWorldDirection(new THREE.Vector3()).toArray(), mine = actors[ME].box;
+  let best = null;
+  for (const t of [...Object.values(props), ...Object.values(actors).filter(a => a.box !== mine && state.players[a.id]?.alive)]) {
+    const dist = rayBox(o, d, t.box.pos, t.box.half);
+    if (dist < (best?.dist ?? Infinity)) best = { id: t.id, box: t.box, dist, prop: !actors[t.id] };
+  }
+  if (!best || cast(o, d, best.dist) < best.dist) return null;
+  const at = o.map((x, k) => x + d[k] * best.dist);
+  return Math.hypot(...at.map((x, k) => x - mine.pos[k])) <= reach + mine.half[1] ? best : null;
+}
+// Bots, so a round can be played alone. A hiding bot turns into a random prop and walks off to stand among the
+// props. A seeking bot wanders from prop to prop and swings at whatever is close, so it finds hiders by luck.
+function steer(a, dt) {
+  const p = state.players[a.id], box = a.box, list = Object.values(props), pick = () => list[Math.floor(Math.random() * list.length)];
+  box.vel[0] = box.vel[2] = 0;
+  if (!p.alive || state.phase === 'over' || (p.team === 'seeker' && state.phase === 'hiding')) return;
+  if (p.team === 'hider' && !p.disguise) dispatch({ type: 'disguise', id: a.id, prop: pick().id });
+  if (p.team === 'seeker' && (a.think = (a.think ?? 0) - dt) <= 0) {
+    a.think = 1;
+    const [close] = [...list, ...Object.values(actors).filter(o => state.players[o.id]?.alive && state.players[o.id].team === 'hider')]
+      .map(t => ({ t, d: [t.box.pos[0] - box.pos[0], 0, t.box.pos[2] - box.pos[2]] })).filter(c => Math.hypot(...c.d) < 1.6)
+      .sort((x, y) => Math.hypot(...x.d) - Math.hypot(...y.d));
+    if (close && Math.random() < 0.5) dispatch({ type: 'hit', id: a.id, target: close.t.id });
+    if (Math.random() < 0.2) a.goal = null;
+  }
+  a.goal ??= pick().box.pos.map((x, k) => x + (k === 1 ? 0 : 2 * Math.random() - 1));
+  const to = [a.goal[0] - box.pos[0], a.goal[2] - box.pos[2]], len = Math.hypot(...to);
+  if (len < 0.5) { if (p.team === 'seeker') a.goal = null; return; }
+  box.vel[0] = (2 * to[0]) / len;
+  box.vel[2] = (2 * to[1]) / len;
+  if (!a.disguise) a.group.rotation.y = Math.atan2(to[0], to[1]);
+}
+
+// Your controller.
+const SPEED = { walk: 1.8, zesty_walk: 1.8, sprint: 4.5 }; // m/s, for In Place clips, which don't say
+const keys = new Set();
+let zesty = false, moving = false; // moving: a direction key is held, as of the last frame
+const held = action => keys.has(bind[action]);
+// You can't move while you're out, or as a seeker while the hiders hide.
+const free = () => state?.players[ME]?.alive && !(state.players[ME].team === 'seeker' && state.phase === 'hiding');
+function press(input) {
+  const action = Object.keys(bind).find(a => bind[a] === input), me = actors[ME];
+  if (action === 'turn' && scan) { scan.turnAround = !scan.turnAround; rigScan(); }
+  if (action === 'bones' && anim) anim.helper.visible = bonesShown = !bonesShown;
+  if (action === 'hud') document.getElementById('hud').toggleAttribute('hidden');
+  if (action === 'ground' && room) room.visible = !room.visible;
+  if (action === 'view') firstPerson = !firstPerson;
+  if (action === 'tpose') tposing = !tposing;
+  if (action === 'zesty') document.getElementById('zesty').textContent = (zesty = !zesty) ? 'on' : 'off';
+  if (!free()) return;
+  const team = state.players[ME].team;
+  if (action === 'jump') {
+    if (me.box.onGround) me.box.vel[1] = JUMP;
+    if (anim && team === 'seeker') { // hiders don't animate
+      if (anim.current === 'jump' && busy()) { if (!moving) play('backflip', 0.15); } // pressed again before the jump is over
+      else if (!busy()) play('jump', 0.1);
+    }
+  }
+  if (action === 'attack') {
+    // Pressing attack again mid-swing starts the swing over, so attacks can be spammed.
+    if (anim && team === 'seeker' && (!busy() || anim.current === 'attack') && !moving) play('attack', 0.1);
+    const target = team === 'seeker' && aimed(1.2);
+    if (target) dispatch({ type: 'hit', id: ME, target: target.id });
+  }
+  if (action === 'disguise' && team === 'hider') {
+    const target = aimed(3);
+    if (target?.prop) dispatch({ type: 'disguise', id: ME, prop: target.id });
+  }
+  if (action === 'use') {
+    const target = !holding && aimed(2);
+    drop();
+    if (target?.prop && target.box.mass <= 60) (holding = target.box).held = me.box;
+  }
+}
+addEventListener('keydown', e => {
+  if (capturing) { e.preventDefault(); return rebind(e.code); }
+  if (e.code === 'Escape') {
+    if (performance.now() - unlockedAt < 300) return; // this Esc let go of the mouse, which already opened settings
+    return show({ game: 'settings', main: 'settings', settings: 'back', controls: 'settings', character: 'settings' }[screen]);
+  }
+  if (!menu.hidden) return; // the menus have the keyboard
+  keys.add(e.code);
+  if (!e.repeat) press(e.code);
+});
+addEventListener('keyup', e => keys.delete(e.code));
+renderer.domElement.addEventListener('pointerdown', e => {
+  if (!document.pointerLockElement) lockMouse();
+  keys.add('Mouse' + e.button);
+  press('Mouse' + e.button);
+});
+renderer.domElement.addEventListener('contextmenu', e => e.preventDefault()); // right-click is a control
+addEventListener('pointerup', e => keys.delete('Mouse' + e.button));
+
+const clock = new THREE.Clock(), roundEl = document.getElementById('round'), blindEl = document.getElementById('blind');
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  if (!menu.hidden && screen === 'character') {
+    turntable.rotation.y += 0.8 * dt;
+    previewRenderer.render(previewScene, previewCamera);
+  }
+  send(dt);
+  if (!state) { // the map is still loading, or you're joining
+    roundEl.textContent = inGame ? 'Joining...' : '';
+    return menu.hidden && renderer.render(scene, camera);
+  }
+  // The round goes on behind the menus: the others are still playing.
+  if (net.host) dispatch({ type: 'tick', dt });
+  sync();
+  const me = actors[ME], fwd = new THREE.Vector3(-Math.sin(yaw), 0, -Math.cos(yaw)), right = new THREE.Vector3(Math.cos(yaw), 0, -Math.sin(yaw));
+  const look = new THREE.Vector3(-Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch));
+  // The camera's pivot: your eyes in first person; over your shoulder in third, so the crosshair clears you.
+  const pivot = () => new THREE.Vector3(me.box.pos[0], me.disguise ? me.box.pos[1] + me.box.half[1] + 0.2 : me.box.pos[1] - me.box.half[1] + (firstPerson ? 1.62 : 1.5), me.box.pos[2])
+    .addScaledVector(right, firstPerson ? 0 : 0.5);
+  const move = new THREE.Vector3();
+  if (free()) move.addScaledVector(fwd, held('forward') - held('back')).addScaledVector(right, held('right') - held('left'));
+  moving = move.lengthSq() > 0;
+  // Hiders hold the A-pose whatever they do; seekers walk, run and stand.
+  const stride = held('sprint') ? 'sprint' : zesty ? 'zesty_walk' : 'walk', hider = state.players[ME].team === 'hider';
+  const gait = hider ? 'apose' : !moving ? (tposing ? 'tpose' : 'idle') : stride;
+  if (moving) tposing = false;
+  // Each clip's own travel speed, so its feet don't slide.
+  move.normalize().multiplyScalar((gait === stride && anim?.speeds[gait]) || SPEED[stride]);
+  me.box.vel[0] = move.x;
+  me.box.vel[2] = move.z;
+  if (moving && !me.disguise) player.rotation.y = Math.atan2(move.x, move.z);
+  if (anim) {
+    // Walking or sprinting cuts an attack or backflip short; a jump carries on.
+    if (hider || !busy() || (moving && anim.current !== 'jump')) play(anim.actions[gait] ? gait : moving && anim.actions.walk ? 'walk' : 'idle');
+    anim.mixer.update(dt);
+    const root = anim.roots[anim.current];
+    if (root) { // a one-shot's own travel (the backflip lands behind where it took off), turned the way he faces
+      const at = root.evaluate(anim.actions[anim.current].time);
+      const travel = new THREE.Vector3(at[0] - anim.rootAt[0], 0, at[1] - anim.rootAt[1]).applyAxisAngle(THREE.Object3D.DEFAULT_UP, player.rotation.y);
+      anim.rootAt = [at[0], at[1]];
+      me.box.pos[0] += travel.x;
+      me.box.pos[2] += travel.z;
+    }
+  }
+  for (const a of Object.values(actors)) if (a.bot && a.local) steer(a, dt);
+  for (const a of Object.values(actors)) if (!a.local && a.to) { // the others glide to where they last were
+    const goal = [a.to[0], a.to[1] + a.box.half[1], a.to[2]], far = Math.hypot(...goal.map((x, k) => x - a.box.pos[k])) > 3;
+    a.box.pos = goal.map((x, k) => (far ? x : a.box.pos[k] + (x - a.box.pos[k]) * Math.min(1, 15 * dt)));
+    a.box.vel = [0, 0, 0];
+    if (!a.disguise) a.group.rotation.y = a.rot;
+    a.anim?.mixer.update(dt);
+  }
+  if (holding) { // carried in front of you, wherever you look
+    const at = pivot().addScaledVector(look, 0.6 + Math.max(...holding.half) + me.box.half[0]);
+    for (let k = 0; k < 3; k++) holding.vel[k] = 10 * (at.getComponent(k) - holding.pos[k]);
+    if (at.distanceTo(new THREE.Vector3(...holding.pos)) > 2) drop(); // it's stuck on something
+  }
+  step([...Object.values(props), ...Object.values(actors).filter(a => state.players[a.id]?.alive)].map(t => t.box), cast, dt);
+  // ponytail: anything that falls out of the map goes back to where it started, not through any respawn logic.
+  for (const p of Object.values(props)) if (p.box.pos[1] < lowest - 20) Object.assign(p.box, { pos: [...p.start], vel: [0, 0, 0] });
+  for (const a of Object.values(actors)) if (a.local && a.box.pos[1] < lowest - 20) place(a);
+  for (const t of [...Object.values(props), ...Object.values(actors)]) t.group.position.set(t.box.pos[0], t.box.pos[1] - t.box.half[1], t.box.pos[2]);
+
+  const eye = pivot(), behind = firstPerson ? 0 : Math.max(0, Math.min(distance, cast(eye.toArray(), look.clone().negate().toArray(), distance) - 0.2));
+  camera.position.copy(eye).addScaledVector(look, -behind);
+  camera.lookAt(eye.addScaledVector(look, 1));
+
+  const p = state.players[ME], t = Math.ceil(state.time), left = Object.values(state.players).filter(q => q.alive && q.team === 'hider').length;
+  const text = `${p.alive ? (p.team === 'seeker' ? 'Seeker' : 'Hider') : 'Out'} · ${{ hiding: 'hiding', seeking: 'seeking', over: 'next round in' }[state.phase]} ` +
+    `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')} · ${Math.max(0, p.hp)} HP · ${left} hider${left === 1 ? '' : 's'} left`;
+  if (roundEl.textContent !== text) roundEl.textContent = text;
+  blindEl.hidden = !(p.team === 'seeker' && state.phase === 'hiding');
+  if (!blindEl.hidden) blindEl.textContent = `The hiders are hiding... ${t}`;
+  if (menu.hidden) renderer.render(scene, camera);
+});
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
